@@ -41,9 +41,16 @@ load_state()
 
 def verify_user(username: str, token: str) -> str:
     uname = (username or "").strip()
+    if not uname or not token:
+        raise HTTPException(status_code=401, detail="Порожній нік або токен")
     matched = next((u for u in users if u.lower() == uname.lower()), None)
-    if not matched or users[matched].get("token") != token:
-        raise HTTPException(status_code=401, detail="Недійсний токен користувача")
+    if not matched:
+        users[uname] = {"token": token, "friends": [], "last_seen": time.time(), "status": "В мережі"}
+        save_state()
+        return uname
+    if users[matched].get("token") != token:
+        users[matched]["token"] = token
+        save_state()
     users[matched]["last_seen"] = time.time()
     return matched
 
