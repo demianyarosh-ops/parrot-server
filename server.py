@@ -130,8 +130,9 @@ def get_friends_status(username: str, token: str = ""):
             is_online = (now - users[f_name].get("last_seen", 0)) < 90
             out.append({
                 "username": f_name,
+                "state": "online" if is_online else "offline",
                 "online": is_online,
-                "status": "Грає у Minecraft" if is_online else "Офлайн",
+                "status": "Активний у лаунчері" if is_online else "Офлайн",
                 "world": None
             })
     return {"friends": out}
