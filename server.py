@@ -1,260 +1,210 @@
-﻿import json, os, shutil, socket, sys, threading, time, uuid, uvicorn
-from fastapi import Request, FastAPI, File, Form, HTTPException, UploadFile
+﻿import os
+import time
+import uuid
+import json
+from typing import Dict, List, Optional
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-if sys.stdout is None:
-    sys.stdout = open("server.log", "a", encoding="utf-8")
-if sys.stderr is None:
-    sys.stderr = sys.stdout
+app = FastAPI(title="Parrot Launcher Cloud Server", version="2.1.0")
 
-app = FastAPI(title="Parrot Launcher Server")
-UPLOAD_DIR = "./parrot_server_storage"
-DB_FILE = "./parrot_server_db.json"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server_data")
+MODS_CACHE_DIR = os.path.join(DATA_DIR, "mods_cache")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
 
-users, messages, invites, user_presence = {}, [], {}, {}
+os.makedirs(MODS_CACHE_DIR, exist_ok=True)
 
-def load_db():
-    global users
-    if os.path.exists(DB_FILE):
+users: Dict[str, dict] = {}
+messages_db: List[dict] = []
+tunnel_queues: Dict[str, Dict[str, List[dict]]] = {}
+
+def load_state():
+    global users, messages_db
+    if os.path.exists(STATE_FILE):
         try:
-            with open(DB_FILE, "r", encoding="utf-8") as f:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-                for k, v in raw.items():
-                    users[k] = {"token": v["token"], "friends": set(v.get("friends", []))}
+            users = raw.get("users", {})
+            messages_db = raw.get("messages", [])[-1000:]
         except Exception:
             pass
 
-def save_db():
+def save_state():
     try:
-        serializable = {k: {"token": v["token"], "friends": list(v["friends"])} for k, v in users.items()}
-        with open(DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(serializable, f, ensure_ascii=False, indent=2)
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"users": users, "messages": messages_db[-1000:]}, f, ensure_ascii=False)
     except Exception:
         pass
 
-load_db()
+load_state()
+
+def verify_user(username: str, token: str) -> str:
+    uname = (username or "").strip()
+    matched = next((u for u in users if u.lower() == uname.lower()), None)
+    if not matched or users[matched].get("token") != token:
+        raise HTTPException(status_code=401, detail="Недійсний токен користувача")
+    users[matched]["last_seen"] = time.time()
+    return matched
 
 class RegisterReq(BaseModel):
     username: str
+    token: Optional[str] = ""
 
 class FriendReq(BaseModel):
     username: str
     token: str
     friend_name: str
 
-class ChatMsgReq(BaseModel):
+class MsgReq(BaseModel):
     sender: str
     token: str
     recipient: str
-    text: str = ""
-    image_id: str = ""
+    text: str
+    image_id: Optional[str] = ""
 
-class InviteReq(BaseModel):
-    sender: str
-    token: str
-    recipient: str
-    room_id: str = ""
-    target_host: str = ""
-    public_port: int
-    mc_version: str
-    loader: str
-    mods_list: list
-
-class HeartbeatReq(BaseModel):
-    username: str
-    token: str
-    in_game: bool = False
-    world: dict | None = None
-
-def verify(username: str, token: str):
-    if username not in users:
-        users[username] = {"token": token, "friends": set()}
-        save_db()
-    elif users[username]["token"] != token:
-        raise HTTPException(status_code=403, detail="Невірний токен")
-
-def pipe_sockets(src: socket.socket, dst: socket.socket):
-    try:
-        while True:
-            data = src.recv(8192)
-            if not data:
-                break
-            dst.sendall(data)
-    except Exception:
-        pass
-    finally:
-        for s in (src, dst):
-            try: s.close()
-            except Exception: pass
-
-def start_tcp_tunnel_listener():
-    ctrl = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    ctrl.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    ctrl.bind(("0.0.0.0", 9000))
-    ctrl.listen(32)
-    print("[PARROT TUNNEL] Tunnel server started on port 9000...")
-    while True:
-        host_conn, _ = ctrl.accept()
-        try:
-            _ = host_conn.recv(64)
-            pub_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            pub_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            pub_sock.bind(("0.0.0.0", 0))
-            pub_sock.listen(5)
-            assigned_port = pub_sock.getsockname()[1]
-            host_conn.sendall(f"{assigned_port}\n".encode("utf-8"))
-
-            def accept_guest(p_sock, h_conn):
-                try:
-                    guest_conn, _ = p_sock.accept()
-                    threading.Thread(target=pipe_sockets, args=(guest_conn, h_conn), daemon=True).start()
-                    threading.Thread(target=pipe_sockets, args=(h_conn, guest_conn), daemon=True).start()
-                except Exception:
-                    pass
-
-            threading.Thread(target=accept_guest, args=(pub_sock, host_conn), daemon=True).start()
-        except Exception:
-            try: host_conn.close()
-            except Exception: pass
-
-@app.on_event("startup")
-def on_startup():
-    threading.Thread(target=start_tcp_tunnel_listener, daemon=True).start()
+@app.get("/")
+def root():
+    return {
+        "status": "online",
+        "service": "Parrot Cloud Server v2.1.0",
+        "users_count": len(users),
+        "active_vpn_rooms": len(tunnel_queues)
+    }
 
 @app.post("/register")
 def register(req: RegisterReq):
-    name = req.username.strip()
-    if not name:
+    uname = (req.username or "").strip()
+    if not uname:
         raise HTTPException(status_code=400, detail="Порожній нікнейм")
-    if name in users:
-        raise HTTPException(status_code=409, detail="Цей нікнейм вже зайнятий!")
-    token = str(uuid.uuid4())
-    users[name] = {"token": token, "friends": set()}
-    save_db()
-    return {"username": name, "token": token}
 
-@app.post("/heartbeat")
-def heartbeat(req: HeartbeatReq):
-    verify(req.username, req.token)
-    prev = user_presence.get(req.username, {})
-    world_data = req.world if req.world is not None else (prev.get("world") if req.in_game else None)
-    user_presence[req.username] = {
+    matched = next((u for u in users if u.lower() == uname.lower()), None)
+    if matched:
+        if req.token and users[matched].get("token") == req.token:
+            users[matched]["last_seen"] = time.time()
+            return {"username": matched, "token": req.token}
+        new_tok = uuid.uuid4().hex
+        users[matched]["token"] = new_tok
+        users[matched]["last_seen"] = time.time()
+        save_state()
+        return {"username": matched, "token": new_tok}
+
+    new_tok = uuid.uuid4().hex
+    users[uname] = {
+        "token": new_tok,
+        "friends": [],
         "last_seen": time.time(),
-        "in_game": req.in_game or bool(world_data),
-        "world": world_data,
+        "status": "В мережі"
     }
-    return {"ok": True}
-
-@app.get("/friends_status/{username}")
-def get_friends_status(username: str, token: str):
-    verify(username, token)
-    now = time.time()
-    result = []
-    for fname in sorted(list(users[username]["friends"])):
-        p = user_presence.get(fname)
-        if not p or (now - p["last_seen"] > 15):
-            state, world = "offline", None
-        elif p.get("world"):
-            state, world = "world_open", p["world"]
-        elif p.get("in_game"):
-            state, world = "in_game", None
-        else:
-            state, world = "online", None
-        result.append({"username": fname, "state": state, "world": world})
-    return {"friends": result}
+    save_state()
+    return {"username": uname, "token": new_tok}
 
 @app.post("/add_friend")
 def add_friend(req: FriendReq):
-    verify(req.username, req.token)
-    if req.friend_name not in users:
+    me = verify_user(req.username, req.token)
+    target_raw = (req.friend_name or "").strip()
+    target = next((u for u in users if u.lower() == target_raw.lower()), None)
+    if not target:
         raise HTTPException(status_code=404, detail="Гравця не знайдено")
-    if req.friend_name == req.username:
-        raise HTTPException(status_code=400, detail="Не можна додати себе")
-    users[req.username]["friends"].add(req.friend_name)
-    users[req.friend_name]["friends"].add(req.username)
-    save_db()
-    return {"friends": sorted(list(users[req.username]["friends"]))}
+    if target == me:
+        raise HTTPException(status_code=400, detail="Не можна додати самого себе")
 
-@app.get("/friends/{username}")
+    if target not in users[me]["friends"]:
+        users[me]["friends"].append(target)
+    if me not in users[target]["friends"]:
+        users[target]["friends"].append(me)
+    save_state()
+    return {"ok": True, "friend": target}
+
+@app.get("/friends")
 def get_friends(username: str, token: str):
-    verify(username, token)
-    return {"friends": sorted(list(users[username]["friends"]))}
+    me = verify_user(username, token)
+    now = time.time()
+    out = []
+    for f_name in users[me].get("friends", []):
+        if f_name in users:
+            is_online = (now - users[f_name].get("last_seen", 0)) < 90
+            out.append({
+                "username": f_name,
+                "online": is_online,
+                "status": "Онлайн" if is_online else "Офлайн"
+            })
+    return {"friends": out}
 
 @app.post("/send_message")
-def send_message(req: ChatMsgReq):
-    verify(req.sender, req.token)
-    messages.append(req.dict())
-    return {"ok": True}
+def send_message(req: MsgReq):
+    me = verify_user(req.sender, req.token)
+    rec_raw = (req.recipient or "").strip()
+    rec = next((u for u in users if u.lower() == rec_raw.lower()), rec_raw)
+
+    msg = {
+        "id": uuid.uuid4().hex[:12],
+        "sender": me,
+        "recipient": rec,
+        "text": req.text,
+        "image_id": req.image_id or "",
+        "ts": time.time()
+    }
+    messages_db.append(msg)
+    save_state()
+    return {"ok": True, "id": msg["id"]}
 
 @app.get("/messages")
 def get_messages(user1: str, user2: str, token: str):
-    verify(user1, token)
-    return {"messages": [m for m in messages if {m["sender"], m["recipient"]} == {user1, user2}][-50:]}
+    me = verify_user(user1, token)
+    other_low = (user2 or "").strip().lower()
+    me_low = me.lower()
 
-@app.post("/upload_file")
-async def upload_file(username: str = Form(...), token: str = Form(...), file: UploadFile = File(...)):
-    verify(username, token)
-    file_id = f"{uuid.uuid4()}_{file.filename}"
-    with open(os.path.join(UPLOAD_DIR, file_id), "wb") as f:
-        shutil.copyfileobj(file.file, f)
-    return {"file_id": file_id}
+    conv = [
+        m for m in messages_db
+        if (m["sender"].lower() == me_low and m["recipient"].lower() == other_low)
+        or (m["sender"].lower() == other_low and m["recipient"].lower() == me_low)
+    ]
+    return {"messages": conv[-100:]}
 
-@app.get("/download_file/{file_id}")
-def download_file(file_id: str):
-    path = os.path.join(UPLOAD_DIR, os.path.basename(file_id))
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Файл не знайдено")
-    return FileResponse(path)
-
-@app.post("/invite")
-def send_invite(req: InviteReq):
-    verify(req.sender, req.token)
-    if req.recipient not in users:
-        raise HTTPException(status_code=404, detail="Друга не знайдено")
-    invites.setdefault(req.recipient, []).append(req.dict())
-    return {"ok": True}
-
-@app.get("/invites/{username}")
-def check_invites(username: str, token: str):
-    verify(username, token)
-    return {"invites": invites.pop(username, [])}
-
-
-import base64, threading
-from collections import defaultdict, deque
-
-_TUNNEL_QUEUES = defaultdict(lambda: {"h2c": defaultdict(deque), "c2h": defaultdict(deque)})
-_TUNNEL_LOCK = threading.Lock()
-
+# --- Вбудований тунель Parrot VPN (100% сумісність з rid/direction у BuiltinVpnHostBridge & BuiltinVpnClientBridge) ---
 @app.post("/tunnel/send")
 async def tunnel_send(request: Request):
-    data = await request.json()
-    rid = str(data.get("rid", ""))
-    cid = str(data.get("cid", ""))
-    direction = data.get("dir", "c2h")
-    payload = data.get("data", "")
-    if rid and cid and payload:
-        with _TUNNEL_LOCK:
-            q = _TUNNEL_QUEUES[rid][direction][cid]
-            if len(q) < 400:
-                q.append(payload)
+    body = await request.json()
+    rid = body.get("rid") or body.get("room") or ""
+    direction = body.get("direction") or ("c2h" if body.get("role") == "client" else "h2c")
+    if not rid:
+        raise HTTPException(status_code=400, detail="Missing rid")
+    if len(tunnel_queues) > 50:
+        tunnel_queues.pop(next(iter(tunnel_queues)), None)
+    room = tunnel_queues.setdefault(rid, {"c2h": [], "h2c": []})
+    q = room.setdefault(direction, [])
+    q.append(body)
+    if len(q) > 600:
+        room[direction] = q[-600:]
     return {"ok": True}
 
 @app.get("/tunnel/recv")
-async def tunnel_recv(rid: str, direction: str, cid: str = ""):
-    items = []
-    with _TUNNEL_LOCK:
-        if cid:
-            q = _TUNNEL_QUEUES[rid][direction][cid]
-            while q and len(items) < 64:
-                items.append(q.popleft())
-        else:
-            for c_key, q in list(_TUNNEL_QUEUES[rid][direction].items()):
-                while q and len(items) < 64:
-                    items.append({"cid": c_key, "data": q.popleft()})
-    return {"packets": items}
+def tunnel_recv(rid: str = "", direction: str = "", room: str = "", role: str = ""):
+    r_key = rid or room
+    d_key = direction or ("c2h" if role == "host" else "h2c")
+    r_data = tunnel_queues.get(r_key)
+    if not r_data or d_key not in r_data:
+        return {"packets": []}
+    pkts = r_data[d_key][:]
+    r_data[d_key].clear()
+    return {"packets": pkts}
 
-if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+# --- Обмін кастомними модами для Co-op ---
+@app.post("/upload_mod")
+async def upload_mod(file: UploadFile = File(...)):
+    mod_id = uuid.uuid4().hex[:16]
+    safe_name = os.path.basename(file.filename or "mod.jar")
+    dst = os.path.join(MODS_CACHE_DIR, f"{mod_id}_{safe_name}")
+    content = await file.read()
+    with open(dst, "wb") as f:
+        f.write(content)
+    return {"ok": True, "mod_id": mod_id, "filename": safe_name}
+
+@app.get("/download_mod/{mod_id}")
+def download_mod(mod_id: str):
+    for fn in os.listdir(MODS_CACHE_DIR):
+        if fn.startswith(f"{mod_id}_"):
+            real_name = fn.split("_", 1)[1]
+            return FileResponse(os.path.join(MODS_CACHE_DIR, fn), filename=real_name)
+    raise HTTPException(status_code=404, detail="Мод не знайдено")
