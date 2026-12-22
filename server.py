@@ -105,7 +105,8 @@ def add_friend(req: FriendReq):
     target_raw = (req.friend_name or "").strip()
     target = next((u for u in users if u.lower() == target_raw.lower()), None)
     if not target:
-        raise HTTPException(status_code=404, detail="Гравця не знайдено")
+        target = target_raw
+        users[target] = {"token": uuid.uuid4().hex, "friends": [], "last_seen": 0, "status": "Офлайн"}
     if target == me:
         raise HTTPException(status_code=400, detail="Не можна додати самого себе")
 
@@ -115,6 +116,25 @@ def add_friend(req: FriendReq):
         users[target]["friends"].append(me)
     save_state()
     return {"ok": True, "friend": target}
+
+
+@app.get("/friends_status/{username}")
+def get_friends_status(username: str, token: str = ""):
+    me = verify_user(username, token) if token else next((u for u in users if u.lower() == username.strip().lower()), None)
+    if not me:
+        return {"friends": []}
+    now = time.time()
+    out = []
+    for f_name in users[me].get("friends", []):
+        if f_name in users:
+            is_online = (now - users[f_name].get("last_seen", 0)) < 90
+            out.append({
+                "username": f_name,
+                "online": is_online,
+                "status": "Грає у Minecraft" if is_online else "Офлайн",
+                "world": None
+            })
+    return {"friends": out}
 
 @app.get("/friends")
 def get_friends(username: str, token: str):
