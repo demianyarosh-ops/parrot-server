@@ -111,9 +111,8 @@ def add_friend(req: FriendReq):
     me = verify_user(req.username, req.token)
     target_raw = (req.friend_name or "").strip()
     target = next((u for u in users if u.lower() == target_raw.lower()), None)
-    if not target:
-        target = target_raw
-        users[target] = {"token": uuid.uuid4().hex, "friends": [], "last_seen": 0, "status": "Офлайн"}
+    if not target or users.get(target, {}).get("last_seen", 0) == 0:
+        raise HTTPException(status_code=404, detail=f"Гравця «{target_raw}» не існує! Друг має спочатку відкрити лаунчер і ввести свій нік.")
     if target == me:
         raise HTTPException(status_code=400, detail="Не можна додати самого себе")
 
@@ -124,6 +123,31 @@ def add_friend(req: FriendReq):
     save_state()
     return {"ok": True, "friend": target}
 
+
+
+@app.get("/user_exists")
+def user_exists(username: str = ""):
+    q = (username or "").strip().lower()
+    if not q:
+        return {"exists": False}
+    found = next((u for u, d in users.items() if u.lower() == q and d.get("last_seen", 0) > 0), None)
+    return {"exists": bool(found), "username": found}
+
+@app.post("/remove_friend")
+@app.post("/delete_friend")
+def remove_friend(req: FriendReq):
+    me = verify_user(req.username, req.token)
+    target_raw = (req.friend_name or "").strip()
+    target = next((u for u in users if u.lower() == target_raw.lower()), None)
+    if target:
+        if target in users.get(me, {}).get("friends", []):
+            users[me]["friends"].remove(target)
+        if me in users.get(target, {}).get("friends", []):
+            users[target]["friends"].remove(me)
+        if users.get(target, {}).get("last_seen", 0) == 0:
+            users.pop(target, None)
+        save_state()
+    return {"ok": True, "removed": target or target_raw}
 
 @app.get("/friends_status/{username}")
 def get_friends_status(username: str, token: str = ""):
